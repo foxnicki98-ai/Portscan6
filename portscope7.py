@@ -871,5 +871,290 @@ class TrafficTab7(p6.TrafficTab6):
                                 "happy", 9)
 
     # ---- writing
+    def shown_items(self):
+        items = self.cap.pkts
+        if self.only.get() and self.fn:
+            items = [it for it in items if self.fn(it[2])]
+        return items
+
     def save_as(self):
-        items
+        items = self.shown_items()
+        if not items:
+            messagebox.showinfo("Nothing to save", "Capture some packets first, or open a file.")
+            return
+        default = ".pcapng" if self.meta and self.meta["format"].startswith("pcapng") else ".pcap"
+        ext = ask_format(self, default)
+        if not ext:
+            return
+        name = next(n for e, n, _ in FORMATS if e == ext)
+        path = filedialog.asksaveasfilename(title="Save as...", defaultextension=ext,
+                                            filetypes=[(f"{name} ({ext})", f"*{ext}")], initialfile="capture" + ext)
+        if path:
+            if not os.path.splitext(path)[1]:
+                path += ext
+            self.finish_save(path, items)
+
+    def finish_save(self, path, items):
+        super().finish_save(path, items)
+        if path.lower().endswith(".pcapng") and self.msg.get().startswith("Saved"):
+            self.prog.add("ng_saves")
+            self.prog.gain(10)
+            self.mascot.say(line("ng_save"), "happy", 8, prio=True)
+
+    # ---- comments and properties
+    def comment_packet(self):
+        pkt = self.menu_pkt
+        if pkt is None:
+            sel = self.tree.selection()
+            item = self.cap.by_no.get(int(sel[0])) if sel else None
+            pkt = item[2] if item else None
+        if pkt is None:
+            self.mascot.say("Click a packet first, then add a note to it.", "idle", 5)
+            return
+        text = simpledialog.askstring("Packet comment", f"Note for packet {pkt['no']}  (leave empty to remove it):",
+                                      initialvalue=pkt.get("comment", ""), parent=self)
+        if text is None:
+            return
+        text, had = text.strip(), bool(pkt.get("comment"))
+        if text:
+            pkt["comment"] = text
+        else:
+            pkt.pop("comment", None)
+        iid = str(pkt["no"])
+        if self.tree.exists(iid):
+            self.tree.set(iid, "info", pkt["info"] + (f"   [note: {text}]" if text else ""))
+        if text and not had:
+            self.prog.add("comments")
+            self.prog.gain(2)
+            self.mascot.say(line("comment"), "happy", 6)
+
+    def properties(self):
+        win = tk.Toplevel(self)
+        win.title("Capture properties")
+        win.configure(bg=BG)
+        win.geometry("640x460")
+        box = tk.Text(win, bg=PANEL, fg=FG, bd=0, highlightthickness=0, wrap="word", font=("TkFixedFont", 10),
+                      padx=12, pady=10)
+        box.insert("end", properties_text(self.meta, self.cap.pkts))
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        button(win, "Close", win.destroy, PANEL, FG).pack(pady=(0, 10))
+        self.prog.add("props")
+        self.prog.gain(1)
+
+
+# ---------------------------------------------------------------- Recon tab
+def clean_target(text):
+    """Accepts a name, an address or a pasted URL. Returns (host, port_or_None)."""
+    t = text.strip()
+    t = re.sub(r"^[a-z][a-z0-9+.-]*://", "", t, flags=re.I).split("/")[0].split("?")[0].split("#")[0]
+    t = t.rsplit("@", 1)[-1]
+    if t.startswith("["):  # [ipv6]:port
+        host, _, rest = t[1:].partition("]")
+        return host, int(rest[1:]) if rest[1:].isdigit() else None
+    if t.count(":") == 1:
+        host, _, port = t.partition(":")
+        return host, int(port) if port.isdigit() else None
+    return t, None
+
+
+def recon_dns(host, port):
+    yield "h", "DNS: what the name system says"
+    if is_ip(host):
+        try:
+            name, _, _ = socket.gethostbyaddr(host)
+            yield "t", f"Reverse lookup: {host} is called {name}"
+        except (OSError, UnicodeError):
+            yield "t", f"Reverse lookup: {host} has no public name."
+        return
+    server = resolver()
+    yield "t", f"Asking {server} directly..."
+    found = False
+    for label, code in QTYPES.items():
+        try:
+            rcode, answers = dns_query(host, code, server)
+        except (OSError, ValueError, struct.error, IndexError, UnicodeError) as e:
+            yield "t", f"  {label}: no answer ({e.__class__.__name__})"
+            continue
+        if rcode == 3:
+            yield "t", "  That name does not exist (NXDOMAIN)."
+            return
+        for kind, ttl, txt in answers:
+            found = True
+            yield "t", f"  {kind:<6} {txt}   (cached up to {ttl}s)"
+    if not found:
+        yield "t", "  No records found."
+
+
+def recon_web(host, port):
+    yield "h", "Web: what the site's front door shows"
+    tries = [(port, port in TLS_PORTS)] if port else [(80, False), (443, True)]
+    for pt, tls in tries:
+        h = http_get(host, pt, None, tls)
+        scheme = "https" if tls else "http"
+        if "error" in h:
+            yield "t", f"{scheme}://{host}:{pt}  no answer ({h['error']})"
+            continue
+        short, long = web_summary(h)
+        yield "t", f"{scheme}://{host}:{pt}  {short}"
+        yield "t", "\n".join("  " + ln for ln in long.splitlines())
+        missing = [k for k in SEC_HEADERS if k not in h["headers"]]
+        if tls or len(missing) < len(SEC_HEADERS):
+            yield "t", ("  Security headers missing: " + ", ".join(missing)) if missing else \
+                "  All the common security headers are present. Nice!"
+
+
+def recon_tls(host, port):
+    yield "h", "TLS: the padlock details"
+    c = cert_summary(host, port or 443)
+    if not c["ok"]:
+        yield "t", f"Couldn't make a secure connection: {c['why'] or 'no answer'}"
+        return
+    for ln in cert_lines(c):
+        yield "t", ln
+
+
+def recon_whois(host, port):
+    yield "h", "Whois: who registered it"
+    if is_ip(host) and ipaddress.ip_address(host).is_private:
+        yield "t", "That's a private address (it only exists inside a home or office network), so there is no whois."
+        return
+    server, text = whois(host)
+    yield "t", f"(answered by {server})"
+    rows = [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.startswith(("%", "#", ">>>"))]
+    yield "t", "\n".join(rows[:45]) + (f"\n... {len(rows) - 45} more lines" if len(rows) > 45 else "")
+
+
+def recon_trace(host, port):
+    yield "h", "Trace route: the hops between here and there"
+    for cmd in (["traceroute", "-n", "-w", "1", "-m", "20", host], ["tracepath", "-n", host]):
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except OSError:
+            continue
+        end = time.time() + 75
+        for ln in proc.stdout:
+            yield "t", ln.rstrip()
+            if time.time() > end:
+                proc.kill()
+                yield "t", "(stopped after 75 seconds)"
+                break
+        proc.wait()
+        return
+    yield "t", "No trace tool found. Install one with:  pkg install traceroute   (Termux)   or   sudo apt install traceroute"
+
+
+class ReconTab(tk.Frame):
+    TOOLS = [("DNS", recon_dns, "Look up the name's records"), ("Web", recon_web, "Peek at its web server"),
+             ("TLS", recon_tls, "Read its certificate"), ("Whois", recon_whois, "See who registered it"),
+             ("Trace route", recon_trace, "List the hops to get there (slow)")]
+
+    def __init__(self, parent, mascot, prog):
+        super().__init__(parent, bg=BG)
+        self.mascot, self.prog, self.q, self.busy = mascot, prog, queue.Queue(), False
+        tk.Label(self, text="Recon: learn what's publicly known about a name or address", bg=BG, fg=ACCENT,
+                 font=("TkDefaultFont", 12, "bold")).pack(anchor="w", pady=(10, 0))
+        tk.Label(self, text="Only look into things you own or have permission to test. DNS, whois and web "
+                            "pages are public information.", bg=BG, fg=DIM).pack(anchor="w")
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x", pady=8)
+        self.target = tk.StringVar(value="example.com")
+        e = tk.Entry(top, textvariable=self.target, bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+                     font=("TkDefaultFont", 12))
+        e.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+        e.bind("<Return>", lambda _: self.run(self.TOOLS[:4]))
+        self.btns = [button(top, "Everything", lambda: self.run(self.TOOLS[:4]),
+                            tip="DNS, web, TLS and whois in one go")]
+        for name, fn, tip in self.TOOLS:
+            self.btns.append(button(top, name, lambda t=(name, fn, tip): self.run([t]), PANEL, FG, tip=tip))
+        for b in self.btns:
+            b.pack(side="left", padx=3)
+        self.out = tk.Text(self, bg=PANEL, fg=FG, bd=0, highlightthickness=0, wrap="word", padx=10, pady=8,
+                           font=("TkFixedFont", 10), state="disabled")
+        self.out.tag_configure("h", foreground=ACCENT, font=("TkFixedFont", 10, "bold"), spacing1=8)
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.out.yview)
+        self.out.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.out.pack(fill="both", expand=True)
+        self.show("t", "Type a domain (example.com) or an address, then press Everything.")
+
+    def show(self, tag, text):
+        self.out.configure(state="normal")
+        self.out.insert("end", text + "\n", tag)
+        self.out.see("end")
+        self.out.configure(state="disabled")
+
+    def run(self, tools):
+        if self.busy:
+            return
+        host, port = clean_target(self.target.get())
+        if not host:
+            self.mascot.say("Give me a name or address to look into first!", "idle", 5)
+            return
+        self.busy = True
+        for b in self.btns:
+            b.configure(state="disabled")
+        self.out.configure(state="normal")
+        self.out.delete("1.0", "end")
+        self.out.configure(state="disabled")
+        self.mascot.say(line("recon"), "scan", 6)
+        threading.Thread(target=self.work, args=(host, port, tools), daemon=True).start()
+        self.after(150, self.poll)
+
+    def work(self, host, port, tools):
+        for name, fn, _ in tools:
+            try:
+                for item in fn(host, port):
+                    self.q.put(item)
+            except Exception as e:  # a lookup must never crash the app
+                self.q.put(("t", f"{name} failed: {e.__class__.__name__}: {e}"))
+            self.q.put(("count", name))
+        self.q.put(None)
+
+    def poll(self):
+        done = False
+        try:
+            while True:
+                item = self.q.get_nowait()
+                if item is None:
+                    done = True
+                    break
+                tag, text = item
+                if tag == "count":
+                    self.prog.add("traces" if text == "Trace route" else "lookups")
+                    self.prog.gain(3)
+                else:
+                    self.show(tag, text)
+        except queue.Empty:
+            pass
+        if done:
+            self.busy = False
+            for b in self.btns:
+                b.configure(state="normal")
+            self.mascot.say(line("recon_done"), "happy", 8)
+        else:
+            self.after(150, self.poll)
+
+
+# ---------------------------------------------------------------- the window
+class App7(ps.App):
+    """PortScope 5's window, plus the Recon tab. PortScope 6's main() then adds Bluetooth and Missions."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.recon = ReconTab(self.nb, self.mascot, self.prog)
+        self.nb.add(self.recon, text="  Recon  ")
+        root.after(100, lambda: root.title("PortScope 7"))
+        root.after(400, lambda: self.mascot.say(
+            "PortScope 7! New: Recon tab, pcapng with comments, banners and device profiles.", "happy", 10, prio=True))
+
+
+def main():
+    ps.save_items = save_items7  # v5's save routine now understands pcapng and comments
+    ps.ScanTab, ps.DevicesTab, ps.App = ScanTab7, DevicesTab7, App7
+    p6.TrafficTab6 = TrafficTab7  # v6's main() builds the traffic tab from this name
+    p6.main()
+
+
+if __name__ == "__main__":
+    main()
